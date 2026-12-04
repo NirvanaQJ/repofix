@@ -81,7 +81,7 @@ def test_qwen_rejects_more_than_one_tool_call_in_one_reply():
 def test_malformed_tool_arguments_receive_feedback_and_use_one_step(tmp_path, monkeypatch):
     client = Mock()
     call = SimpleNamespace(id="truncated", function=SimpleNamespace(name="apply_patch", arguments='{"edits":['))
-    broken = SimpleNamespace(message=SimpleNamespace(tool_calls=[call]), finish_reason="length")
+    broken = SimpleNamespace(message=SimpleNamespace(tool_calls=[call]), finish_reason="tool_calls")
     finished = SimpleNamespace(message=SimpleNamespace(tool_calls=[]), finish_reason="stop")
     client.chat.completions.create.side_effect = [
         SimpleNamespace(choices=[broken]), SimpleNamespace(choices=[finished]),
@@ -97,7 +97,7 @@ def test_malformed_tool_arguments_receive_feedback_and_use_one_step(tmp_path, mo
     [observation] = outcome["observations"]
     result = observation["result"]
     assert result["error_code"] == "invalid_tool_arguments"
-    assert result["content"]["finish_reason"] == "length"
+    assert result["content"]["json_position"] == len(call.function.arguments)
     feedback = client.chat.completions.create.call_args.kwargs["messages"][-1]
     assert feedback["tool_call_id"] == "truncated"
     assert json.loads(feedback["content"]) == result

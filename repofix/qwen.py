@@ -21,9 +21,10 @@ class QwenConfigurationError(ValueError):
 
 
 class ModelTurnInterrupted(RuntimeError):
-    def __init__(self, reason):
+    def __init__(self, reason, *, incomplete_tool_call=False):
         super().__init__(reason)
         self.reason = reason
+        self.incomplete_tool_call = incomplete_tool_call
 
 
 def load_local_qwen_config():
@@ -99,6 +100,13 @@ def make_qwen_next_action(client, model, messages, tools, *, max_tokens=None, bu
             "line_range": observation["result"].get("line_range"), "content": explanation,
         })}
 
+    def output_limit(entry, *, incomplete_tool_call=False):
+        nonlocal recovery_reason
+        recovery_reason = "model_output_limit"
+        if entry is not None:
+            entry["interruption"] = recovery_reason
+        return ModelTurnInterrupted(recovery_reason, incomplete_tool_call=incomplete_tool_call)
+
     def next_action(observations, *, patch_only=False, early_patch=False, revision_turn=False):
         nonlocal pending_call_id, recovery_reason
         if pending_call_id is not None:
@@ -128,9 +136,10 @@ def make_qwen_next_action(client, model, messages, tools, *, max_tokens=None, bu
         request_messages, request_tools = conversation, tools
         retry_reason, recovery_reason = recovery_reason, None
         if retry_reason:
-            request_messages = [*request_messages, {"role": "user", "content": (
-                "The previous request did not produce a usable response. Return a concise tool call for the next repair step."
-            )}]
+            retry = "The previous request did not produce a usable response. Return a concise tool call for the next repair step."
+            if retry_reason == "model_output_limit":
+                retry += " For a patch, use small exact replacements and return a complete tool argument object."
+            request_messages = [*request_messages, {"role": "user", "content": retry}]
         if patch_only or early_patch or revision_turn:
             request_tools = [tool for tool in tools if tool["function"]["name"] == "apply_patch"]
             instruction = (
@@ -147,6 +156,7 @@ def make_qwen_next_action(client, model, messages, tools, *, max_tokens=None, bu
                 )
             request_messages = [*request_messages, {"role": "user", "content": instruction}]
         options = response_budget
+        entry = None
         if budget is not None:
             try:
                 entry = budget.begin_request(request_messages, request_tools, max_tokens,
@@ -213,30 +223,37 @@ def make_qwen_next_action(client, model, messages, tools, *, max_tokens=None, bu
         choice = completion.choices[0]
         message = choice.message
         calls = message.tool_calls or []
+        capped = getattr(choice, "finish_reason", None) == "length"
         if not calls:
-            if getattr(choice, "finish_reason", None) == "length":
-                recovery_reason = "model_output_limit"
-                if budget is not None:
-                    entry["interruption"] = recovery_reason
-                raise ModelTurnInterrupted(recovery_reason)
+            if capped:
+                raise output_limit(entry)
             return None
-        conversation.append(message)
-        if len(calls) !=1:
+        if len(calls) != 1:
             raise ValueError
         call = calls[0]
-        pending_call_id = call.id
         raw = call.function.arguments
+        argument_error = None
         try:
             arguments = json.loads(raw)
         except (json.JSONDecodeError, TypeError) as error:
-            details = {"message": "Resend complete tool arguments as a JSON object. Keep the edit small."}
+            if capped:
+                raise output_limit(entry, incomplete_tool_call=True) from error
+            argument_error = {"message": "Resend complete tool arguments as a JSON object. Keep the edit small."}
             if isinstance(error, json.JSONDecodeError):
-                details.update(json_position=error.pos, argument_length=len(raw))
-            if getattr(choice, "finish_reason", None) == "length":
-                details["finish_reason"] = "length"
-            return {"name": call.function.name, "argument_error": details}
-        if not isinstance(arguments, dict):
-            return {"name": call.function.name, "argument_error": {"message": "Tool arguments must be a JSON object."}}
+                argument_error.update(json_position=error.pos, argument_length=len(raw))
+        else:
+            if not isinstance(arguments, dict):
+                if capped:
+                    raise output_limit(entry, incomplete_tool_call=True)
+                argument_error = {"message": "Tool arguments must be a JSON object."}
+            elif capped and call.function.name == "apply_patch" and "edits" in arguments:
+                edits = arguments["edits"]
+                if not isinstance(edits, list) or not edits:
+                    raise output_limit(entry, incomplete_tool_call=True)
+        conversation.append(message)
+        pending_call_id = call.id
+        if argument_error is not None:
+            return {"name": call.function.name, "argument_error": argument_error}
         return {"name": call.function.name, "arguments": arguments}
 
     return next_action

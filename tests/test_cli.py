@@ -626,7 +626,7 @@ def test_b2_reserves_the_final_request_until_a_patch_has_applied(tmp_path, monke
         assert report["observations"][-1]["result"]["error_code"] == "invalid_tool_arguments"
 
 
-@pytest.mark.parametrize("initial_response", ("tool_calls", "length", "stop", "no_source"))
+@pytest.mark.parametrize("initial_response", ("tool_calls", "length", "truncated_edits", "stop", "no_source"))
 def test_b2_early_patch_turn_leaves_room_for_visible_feedback(
     baseline_task, capsys, monkeypatch, stub_docker_profile, initial_response,
 ):
@@ -647,7 +647,7 @@ def test_b2_early_patch_turn_leaves_room_for_visible_feedback(
         finish_reason, calls = "tool_calls", []
         source_was_read = initial_response != "no_source"
         first_patch = 4 if initial_response == "tool_calls" else 5
-        early = source_was_read and (step == 4 or (step == 5 and initial_response == "length"))
+        early = source_was_read and (step == 4 or (step == 5 and initial_response in {"length", "truncated_edits"}))
         assert (tools == ["apply_patch"]) is early
         if early:
             assert "controller will run the visible test" in request["messages"][-1]["content"]
@@ -655,6 +655,8 @@ def test_b2_early_patch_turn_leaves_room_for_visible_feedback(
             name, arguments = "read_file", {"relative_path": "sample.py"}
         elif not source_was_read or step < 4:
             name, arguments = "find_symbol", {"symbol": f"symbol_{step}"}
+        elif step == 4 and initial_response == "truncated_edits":
+            name, arguments, finish_reason = "apply_patch", {"edits": '[{"path": "sample.py", "old": "value'}, "length"
         elif step == 4 and initial_response != "tool_calls":
             name, finish_reason = None, initial_response
         else:
@@ -681,7 +683,11 @@ def test_b2_early_patch_turn_leaves_room_for_visible_feedback(
     assert report["agent_completed"] is (expected_exit == 0)
     assert report["early_patch_turn"] and report["model_requests"] == len(requests) <= 6
     restricted_requests = [step for step, req in enumerate(report["model_usage"], 1) if req.get("early_patch_turn")]
-    assert restricted_requests == {"length": [4, 5], "no_source": []}.get(initial_response, [4])
+    assert restricted_requests == {"length": [4, 5], "truncated_edits": [4, 5], "no_source": []}.get(initial_response, [4])
+    if initial_response == "truncated_edits":
+        assert [attempt["step"] for attempt in report["patch_attempts"]] == [5, 6]
+        assert report["model_usage"][3]["interruption"] == "model_output_limit"
+        assert report["model_usage"][4]["retry_after"] == "model_output_limit"
 
 
 def test_revision_frames_skip_out_of_scope_and_overlapping_traceback_locations():

@@ -182,10 +182,12 @@ def run_comparison(workspace, task, decide, strategy, *, max_steps, tool_options
             else:
                 action = decide(history)
         except ModelTurnInterrupted as error:
-            if strategy == "b0" or step == max_steps or retried_interruption:
+            incomplete_tool_call = uses_b2_loop and error.incomplete_tool_call
+            if strategy == "b0" or step == max_steps or (retried_interruption and not incomplete_tool_call):
                 stop_reason = error.reason
                 break
-            retried_interruption = True
+            if not incomplete_tool_call:
+                retried_interruption = True
             continue
         if action is None:
             if early_turn:

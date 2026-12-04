@@ -1,6 +1,25 @@
-from pathlib import Path
-from repofix.tools import read_file, list_symbols, search_code, apply_patch, inspect_diff, run_test_profile, TestContainerCleanupError
+import hashlib
+import json
 import subprocess
+from pathlib import Path
+from repofix.budget import remaining_timeout
+from repofix.context import find_definitions
+from repofix.tools import (
+    EditMatchError,
+    ReadFileError,
+    TestContainerCleanupError,
+    TestContainerTimeout,
+    apply_patch,
+    build_edit_patch,
+    inspect_diff,
+    list_symbols,
+    read_file,
+    read_file_lines,
+    run_test_profile,
+    search_code,
+)
+
+
 def validate_tool_arguments(
     arguments: object,
 ) -> dict[str, str | int]:
@@ -30,6 +49,28 @@ TOOL_REGISTRY = {
     "run_test_profile":run_test_profile
 }
 
+
+def unified_diff_bytes(patch_text: str) -> bytes:
+    if patch_text and not patch_text.endswith("\n"):
+        patch_text += "\n"
+    return patch_text.encode("utf-8")
+
+
+def patch_fingerprint(arguments: object) -> str | None:
+    if not isinstance(arguments, dict):
+        return None
+    try:
+        if set(arguments) == {"patch"} and isinstance(arguments["patch"], str):
+            proposal = unified_diff_bytes(arguments["patch"])
+        elif set(arguments) == {"edits"}:
+            proposal = json.dumps(arguments["edits"], sort_keys=True).encode()
+        else:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(proposal).hexdigest()
+
+
 def dispatch_tool(
         workspace: Path,
         name: str,
@@ -39,29 +80,40 @@ def dispatch_tool(
         expected_versions: dict[str, str] | None = None,
         test_profiles: dict[str, list[str]] | None = None,
         test_timeout_seconds: float = 30,
-        test_container_image: str | None = None
+        test_container_image: str | None = None,
+        docker_prefix: tuple[str, ...] = (),
+        deadline: float | None = None,
 ) -> str | list[dict] | list[str]:
     
     if type(name) is not str:
         raise ValueError
+    if name == "find_symbol":
+        symbol = arguments.get("symbol") if isinstance(arguments, dict) and set(arguments) == {"symbol"} else None
+        if not isinstance(symbol, str) or len(symbol) > 200 or not all(part.isidentifier() for part in symbol.split(".")):
+            raise ValueError("find_symbol requires a Python name or qualified name")
+        return find_definitions(workspace, allowed_paths or (), symbol, deadline=deadline)
     if name not in TOOL_REGISTRY:
        raise ValueError("未知工具")
     if name == "apply_patch":
-        if not isinstance(arguments, dict):
-           raise ValueError("arguments 必须是字典")
-        if set(arguments) != {"patch"}:
-            raise ValueError("arguments 必须且只能包含 patch")
-        patch_text = arguments["patch"]
-        if not isinstance(patch_text, str) or not patch_text:
-           raise ValueError("patch 必须是非空字符串")
         if allowed_paths is None or expected_versions is None:
-           raise ValueError("缺少补丁执行所需的参数")
-        return apply_patch(workspace,patch_text.encode("utf-8"),allowed_paths=allowed_paths,expected_versions=expected_versions,)
+            raise ValueError("缺少补丁执行所需的参数")
+        if not isinstance(arguments, dict):
+            raise ValueError("arguments 必须是字典")
+        if set(arguments) == {"edits"}:
+            patch = build_edit_patch(workspace, arguments["edits"], allowed_paths, expected_versions, deadline=deadline)
+        else:
+            if set(arguments) != {"patch"}:
+                raise ValueError("arguments 必须且只能包含 patch 或 edits")
+            patch_text = arguments["patch"]
+            if not isinstance(patch_text, str) or not patch_text:
+                raise ValueError("patch 必须是非空字符串")
+            patch = unified_diff_bytes(patch_text)
+        return apply_patch(workspace, patch, allowed_paths=allowed_paths, expected_versions=expected_versions, deadline=deadline)
 
     if name == "inspect_diff":
         if not isinstance(arguments, dict) or arguments:
             raise ValueError("inspect_diff 只接受空字典")
-        return inspect_diff(workspace)
+        return inspect_diff(workspace, timeout_seconds=remaining_timeout(deadline))
 
     if name == "run_test_profile":
         if not isinstance(arguments, dict) or set(arguments) != {"profile_id"}:
@@ -73,7 +125,24 @@ def dispatch_tool(
         if test_profiles is None:
             raise ValueError("缺少测试配置表")
 
-        return run_test_profile(workspace, profile_id, test_profiles,timeout_seconds=test_timeout_seconds,container_image=test_container_image)
+        return run_test_profile(
+            workspace, profile_id, test_profiles, timeout_seconds=remaining_timeout(deadline, test_timeout_seconds),
+            container_image=test_container_image, docker_prefix=docker_prefix,
+        )
+
+    if name == "read_file":
+        bounds = {}
+        if isinstance(arguments, dict):
+            arguments = arguments.copy()
+            bounds = {key: arguments.pop(key) for key in ("start_line", "end_line") if key in arguments}
+        try:
+            validated = validate_tool_arguments(arguments)
+        except ValueError as error:
+            raise ReadFileError("invalid_read_arguments", str(error)) from error
+        if bounds:
+            return read_file_lines(workspace, **validated, start_line=bounds.get("start_line"),
+                                   end_line=bounds.get("end_line"), deadline=deadline)
+        return TOOL_REGISTRY[name](workspace, **validated)
 
     if name == "search_code":
         validated = validate_search_arguments(arguments)
@@ -91,7 +160,9 @@ def run_tool(
     expected_versions: dict[str, str] | None = None,
     test_profiles: dict[str, list[str]] | None = None,
     test_timeout_seconds: float = 30,
-    test_container_image: str | None = None
+    test_container_image: str | None = None,
+    docker_prefix: tuple[str, ...] = (),
+    deadline: float | None = None,
 ) -> dict[str, object]:
     try:
         result = dispatch_tool(
@@ -103,6 +174,8 @@ def run_tool(
            test_profiles=test_profiles,
            test_timeout_seconds=test_timeout_seconds,
            test_container_image=test_container_image,
+           docker_prefix=docker_prefix,
+           deadline=deadline,
          )
     except FileNotFoundError:
         return {"status": "error", "content": None, "error_code": "file_not_found"}
@@ -110,7 +183,17 @@ def run_tool(
         return {"status": "error", "content": None, "error_code": "invalid_encoding"}
     except SyntaxError:
         return {"status": "error", "content": None, "error_code": "invalid_syntax"}
-    except ValueError:
+    except ValueError as error:
+        if name == "read_file" and isinstance(error, ReadFileError):
+            content = str(error)
+            if error.code == "invalid_read_arguments":
+                content = "请提供 relative_path，可附带 1 到 65536 的 max_bytes，以及 start_line 和 end_line"
+            return {"status": "error", "content": content, "error_code": error.code}
+        if name == "apply_patch" and isinstance(arguments, dict) and set(arguments) == {"edits"}:
+            result = {"status": "error", "content": str(error), "error_code": "edit_rejected"}
+            if isinstance(error, EditMatchError):
+                result["details"] = error.details
+            return result
         return {"status": "error", "content": None, "error_code": "invalid_request"}
     except OSError:
         return {"status": "error", "content": None, "error_code": "io_error"}
@@ -120,13 +203,26 @@ def run_tool(
             "content": None,
             "error_code": "test_cleanup_failed",
         }
-    except subprocess.TimeoutExpired:
-        return {"status": "error", "content": None, "error_code": "timeout"}
-    except subprocess.CalledProcessError:
-        if name =="inspect_diff":
+    except subprocess.TimeoutExpired as error:
+        details = None
+        if deadline is not None and isinstance(error, TestContainerTimeout):
+            details = {"container_name": error.container_name, "cleanup_confirmed": True}
+        return {"status": "error", "content": details, "error_code": "timeout"}
+    except subprocess.CalledProcessError as error:
+        if name == "inspect_diff":
             return {"status": "error", "content": None, "error_code": "diff_failed"}
-        else:
-            return {"status": "error", "content": None, "error_code": "patch_failed"}
+        stage = "parse" if "--numstat" in error.cmd else "apply"
+        stderr = (error.stderr or b"")[:2048].decode("utf-8", errors="replace").strip()
+        hint = (
+            "Check the file headers, line prefixes, and old/new line counts in each @@ hunk header."
+            if stage == "parse" else
+            "Re-read the current source near the Git error. Copy the exact context and removed lines, including indentation."
+        )
+        return {
+            "status": "error",
+            "content": {"stage": stage, "stderr": stderr, "hint": hint},
+            "error_code": "patch_failed",
+        }
     else:
         return {"status": "ok", "content": result, "error_code": None}
 

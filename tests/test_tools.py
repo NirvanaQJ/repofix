@@ -1,10 +1,13 @@
 import subprocess
 import sys
+from os import kill
 
 import pytest, hashlib
+from repofix.baseline import decode_test_process
 from repofix.tools import read_file, run_read_file, list_symbols, search_code, read_file_at_version, validate_patch_targets
 from repofix.tools import parse_patch_numstat, check_patch_scope, apply_patch, inspect_diff, run_test_profile
 from repofix.tools import build_test_container_argv
+from repofix.tools import TEST_OUTPUT_BYTES, TEST_OUTPUT_TRUNCATED, _capture_test_command
 
 def test_read_file(tmp_path):
     (tmp_path / "sample.py").write_text("你好\n", encoding="utf-8")
@@ -151,6 +154,31 @@ def test_read_file_at_version_byte_limit(tmp_path):
     data = hashlib.sha256(path.read_bytes()).hexdigest()
     assert read_file_at_version(tmp_path, "sample.py", data, max_bytes=3)=="你"
     with pytest.raises(ValueError, match="文件过大"):read_file_at_version(tmp_path, "sample.py", data, max_bytes=2)
+
+
+def test_apply_patch_checks_full_version_of_large_source_file(tmp_path):
+    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
+    path = tmp_path / "sample.py"
+    # Split a UTF-8 character across the 64 KiB read boundary.
+    start = b"value = 1\nlabel = 0\n# "
+    source = start + b"x" * (65535 - len(start)) + "你\n".encode()
+    path.write_bytes(source)
+    patch = (
+        b"--- a/sample.py\n+++ b/sample.py\n@@ -1,2 +1,2 @@\n"
+        b"-value = 1\n+value = 2\n label = 0\n"
+    )
+    expected = {"sample.py": hashlib.sha256(source).hexdigest()}
+    stale = source + b"# changed after the read limit\n"
+    path.write_bytes(stale)
+    with pytest.raises(ValueError, match="文件版本不匹配"):
+        apply_patch(tmp_path, patch, ["sample.py"], expected)
+    assert path.read_bytes() == stale
+
+    path.write_bytes(source)
+    with pytest.raises(ValueError, match="文件过大"):
+        read_file(tmp_path, "sample.py")
+    assert apply_patch(tmp_path, patch, ["sample.py"], expected) == ["sample.py"]
+    assert path.read_bytes() == source.replace(b"value = 1", b"value = 2", 1)
     
 
 def test_validate_patch_targets():
@@ -303,6 +331,10 @@ def test_build_test_container_argv_preserves_argument_boundaries(tmp_path):
         "--security-opt", "no-new-privileges",
         "--rm",
         "--pull", "never",
+        "--log-driver", "local",
+        "--log-opt", "max-size=1m",
+        "--log-opt", "max-file=1",
+        "--log-opt", "compress=false",
         "--cpus", "1",
         "--memory", "2g",
         "--memory-swap", "2g",
@@ -317,6 +349,37 @@ def test_build_test_container_argv_preserves_argument_boundaries(tmp_path):
         workspace, image, command, container_name="repofix-smoke",
     ) == [*default_argv[:2], "--name", "repofix-smoke", *default_argv[2:]]
     assert command == ["python", "-c", "print('hello world')"]
+
+
+def test_capture_test_command_caps_both_streams_and_preserves_exit_marker(tmp_path):
+    source = """
+import sys
+print('stdout head', flush=True)
+print('stderr head', file=sys.stderr, flush=True)
+for _ in range(20):
+    print('x' * 8192, flush=True)
+    print('y' * 8192, file=sys.stderr, flush=True)
+print('stdout tail')
+print('stderr tail', file=sys.stderr)
+print('\\n__repofix_test_exit__=1')
+raise SystemExit(1)
+"""
+    result = _capture_test_command([sys.executable, "-B", "-c", source], cwd=tmp_path, timeout=5)
+    process = decode_test_process({"exit_code": result.returncode, "stdout": result.stdout, "stderr": result.stderr})
+    assert process["test_exit_code"] == 1
+    for name in ("stdout", "stderr"):
+        original = getattr(result, name).encode()
+        assert len(original) == TEST_OUTPUT_BYTES and original.count(TEST_OUTPUT_TRUNCATED) == 1
+        assert process[name].startswith(f"{name} head\n") and process[name].endswith(f"{name} tail\n")
+
+
+def test_capture_test_command_timeout_returns_partial_output_and_reaps_process(tmp_path):
+    source = "import os, sys, time; print(os.getpid(), flush=True); print('ready', file=sys.stderr, flush=True); time.sleep(5)"
+    with pytest.raises(subprocess.TimeoutExpired) as result:
+        _capture_test_command([sys.executable, "-B", "-c", source], cwd=tmp_path, timeout=0.5)
+    assert result.value.stderr == b"ready\n"
+    with pytest.raises(ProcessLookupError):
+        kill(int(result.value.stdout), 0)
 
 
 def test_run_test_profile_selects_registered_command_and_preserves_result(tmp_path):

@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "task_id": "more-itertools-chunked-even-public-example",
+  "base_commit": "4aeb4338ae1407d8da9723e86da99efeb446f719",
+  "repo_snapshot_hash": "sha256:969204a61103275378e580febed340db8859ace214628748c21a187a7c92f107",
+  "image_digest": "sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f",
+  "issue": "A size of zero must produce no chunks, and a negative size must raise ValueError. Neither case should consume the input iterator.",
+  "allowed_paths": ["more_itertools/more.py"],
+  "context_symbol": "chunked_even",
+  "test_profile": {
+    "id": "chunked-even-invalid-size",
+    "python_script": "repro.py",
+    "expected_exit_code": 1,
+    "expected_stderr": "ValueError: Step for islice()"
+  }
+}

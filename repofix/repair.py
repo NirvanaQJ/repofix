@@ -1,4 +1,3 @@
-import hashlib
 import json
 import subprocess
 
@@ -9,6 +8,7 @@ from repofix.comparison import TEST_MODES, comparison_messages, run_comparison
 from repofix.context import build_hinted_context
 from repofix.loop import run_loop
 from repofix.qwen import QwenConfigurationError, make_qwen_next_action
+from repofix.task import source_versions
 from repofix.tools import MAX_READ_LINES, inspect_diff
 
 
@@ -152,13 +152,7 @@ def run_repair(workspace, task, client_factory, *, docker_prefix=(), strategy=No
             report.update(budget.report())
         return {**report, "status": "baseline_failed", "stop_reason": baseline_status}, ""
 
-    expected_versions = {}
-    for path in task.allowed_paths:
-        source = workspace / path
-        if source.resolve() != source or not source.is_file():
-            raise ValueError(f"Expected a regular source file in the snapshot: {path}")
-        with source.open("rb") as file:
-            expected_versions[path] = hashlib.file_digest(file, "sha256").hexdigest()
+    expected_versions = source_versions(workspace, task.allowed_paths)
 
     git = ["git", "-C", str(workspace), "-c", "core.hooksPath=/dev/null"]
     subprocess.run([*git, "init", "--quiet"], check=True, timeout=remaining_timeout(deadline))

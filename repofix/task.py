@@ -12,6 +12,7 @@ from repofix.budget import remaining_timeout
 
 
 SHA256 = r"sha256:[0-9a-f]{64}"
+COMMIT = r"[0-9a-f]{40}|[0-9a-f]{64}"
 
 
 @dataclass(frozen=True)
@@ -100,7 +101,7 @@ def load_task(path: Path) -> TaskSpec:
     if not isinstance(data, dict) or type(data.get("schema_version")) is not int or data["schema_version"] != 1:
         raise ValueError("expected a task object with schema_version 1")
     base_commit = require_text(data, "base_commit")
-    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base_commit):
+    if not re.fullmatch(COMMIT, base_commit):
         raise ValueError("base_commit must be a full Git object ID")
     snapshot_hash = require_text(data, "repo_snapshot_hash")
     image_digest = require_text(data, "image_digest")
@@ -128,27 +129,55 @@ def load_task(path: Path) -> TaskSpec:
 
 
 @contextmanager
-def prepare_workspace(repo: Path, task: TaskSpec, *, deadline=None):
+def archived_snapshot(repo: Path, base_commit: str, *, deadline=None):
+    if not re.fullmatch(COMMIT, base_commit):
+        raise ValueError("base_commit must be a full Git object ID")
     git = ["git", "-C", str(repo.resolve())]
-    object_type = subprocess.check_output([*git, "cat-file", "-t", task.base_commit], stderr=subprocess.PIPE,
+    object_type = subprocess.check_output([*git, "cat-file", "-t", base_commit], stderr=subprocess.PIPE,
                                           timeout=remaining_timeout(deadline))
     if object_type.strip() != b"commit":
         raise ValueError("base_commit does not identify a commit")
 
     with TemporaryFile() as archive:
         subprocess.run(
-            [*git, "archive", "--format=tar", task.base_commit], stdout=archive,
+            [*git, "archive", "--format=tar", base_commit], stdout=archive,
             stderr=subprocess.PIPE, check=True, timeout=remaining_timeout(deadline),
         )
         archive.seek(0)
         actual_hash = f"sha256:{hashlib.file_digest(archive, 'sha256').hexdigest()}"
-        if actual_hash != task.repo_snapshot_hash:
-            raise ValueError(f"snapshot digest mismatch: got {actual_hash}")
         archive.seek(0)
-        with TemporaryDirectory(prefix="repofix-baseline-", dir="/tmp") as directory:
-            workspace = Path(directory)
-            workspace.chmod(0o755)
+        yield archive, actual_hash
+
+
+@contextmanager
+def extract_snapshot(archive, *, deadline=None):
+    with TemporaryDirectory(prefix="repofix-baseline-", dir="/tmp") as directory:
+        workspace = Path(directory)
+        workspace.chmod(0o755)
+        try:
             with tarfile.open(fileobj=archive) as tar:
                 tar.extractall(workspace, filter="data")
-            remaining_timeout(deadline)
+        except tarfile.TarError as error:
+            raise ValueError(f"Invalid Git snapshot archive: {error}") from error
+        remaining_timeout(deadline)
+        yield workspace
+
+
+@contextmanager
+def prepare_workspace(repo: Path, task: TaskSpec, *, deadline=None):
+    with archived_snapshot(repo, task.base_commit, deadline=deadline) as (archive, actual_hash):
+        if actual_hash != task.repo_snapshot_hash:
+            raise ValueError(f"snapshot digest mismatch: got {actual_hash}")
+        with extract_snapshot(archive, deadline=deadline) as workspace:
             yield workspace
+
+
+def source_versions(workspace, allowed_paths):
+    versions = {}
+    for path in allowed_paths:
+        source = workspace / path
+        if source.resolve() != source or not source.is_file():
+            raise ValueError(f"Expected a regular source file in the snapshot: {path}")
+        with source.open("rb") as file:
+            versions[path] = hashlib.file_digest(file, "sha256").hexdigest()
+    return versions

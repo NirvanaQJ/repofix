@@ -11,6 +11,7 @@ from repofix.baseline import run_baseline
 from repofix.budget import BudgetStop, ComparisonBudget, DEFAULT_RUN_SECONDS, DEFAULT_TOTAL_TOKENS, MODEL_REQUEST_SECONDS
 from repofix.cancellation import RunCancelled, cancellation_signals
 from repofix.comparison import COMPARISON_VARIANTS, TEST_MODES
+from repofix.intake import admit_task, prepare_task
 from repofix.qwen import create_qwen_client
 from repofix.repair import MAX_OUTPUT_TOKENS, run_repair
 from repofix.task import load_task, prepare_workspace
@@ -68,6 +69,29 @@ def baseline_command(args):
     return {
         "baseline_reproduced": 0, "unexpected_pass": 1, "unexpected_failure": 1, "timeout": 124,
     }.get(report["status"], 2)
+
+
+def prepare_task_command(args):
+    try:
+        report = prepare_task(args.draft, args.repo, args.output_dir)
+    except (OSError, SyntaxError, ValueError, subprocess.CalledProcessError) as error:
+        report = {"status": "setup_error", "stage": "prepare_task", "error": str(error)}
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report["status"] == "prepared" else 2
+
+
+def admit_command(args):
+    stage = "task_card"
+    try:
+        task = load_task(args.task)
+        stage = "docker_access"
+        prefix = _command_docker_prefix(args)
+        report = admit_task(args.repo, task, args.reference, args.target, args.regression,
+                            target_failure=args.target_failure, docker_prefix=prefix)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        report = {"status": "setup_error", "stage": stage, "error": str(error)}
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return {"admitted": 0, "rejected": 1, "timeout": 124}.get(report["status"], 2)
 
 
 def repair_command(args):
@@ -159,6 +183,17 @@ def main(argv=None):
                "Exit 124: timeout. Exit 130/143: cancelled.",
     )
     baseline.set_defaults(run=baseline_command)
+    prepare = commands.add_parser("prepare-task", help="Pin a task draft to a local Git snapshot")
+    prepare.add_argument("draft", type=Path, help="Task JSON draft with a standalone public Python reproducer")
+    prepare.add_argument("--repo", type=Path, required=True, help="Local Git repository containing the base commit")
+    prepare.add_argument("--output-dir", type=Path, required=True, help="New directory for task.json and repro.py")
+    prepare.set_defaults(run=prepare_task_command)
+    admit = commands.add_parser("admit", help="Verify a task against its base and an independent reference fix")
+    admit.add_argument("--reference", required=True, help="Full reference commit ID")
+    admit.add_argument("--target", type=Path, required=True, help="Trusted independent Python target script")
+    admit.add_argument("--regression", type=Path, required=True, help="Trusted Python regression script")
+    admit.add_argument("--target-failure", default="AssertionError:", help="Expected stderr marker for the baseline target")
+    admit.set_defaults(run=admit_command)
     repair = commands.add_parser("repair", help="Attempt a model repair and save the patch and trace")
     repair.add_argument("--strategy", choices=COMPARISON_VARIANTS,
                         help="Select b0, b1, b2 or a B2 validation ablation")
@@ -184,7 +219,7 @@ def main(argv=None):
     repair.add_argument("--direct", action="store_true", help="Use a direct connection to the model provider")
     repair.add_argument("--output-dir", type=Path, default=Path("workspaces"), help="Parent directory for run artifacts")
     repair.set_defaults(run=repair_command)
-    for command in (baseline, repair):
+    for command in (baseline, admit, repair):
         command.add_argument("task", type=Path, help="Path to the trusted task JSON")
         command.add_argument("--repo", type=Path, required=True, help="Local Git repository containing the base commit")
         sudo = command.add_mutually_exclusive_group()

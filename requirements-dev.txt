@@ -1,0 +1,4 @@
+-r requirements-api.txt
+openai==3.60.0
+pytest==9.2.0
+httpx2==2.16.2

@@ -14,28 +14,8 @@ from repofix.tools import TestContainerCleanupError, TestContainerTimeout, apply
 
 TASK = Path(__file__).with_name("task.json")
 REFERENCE_COMMIT = "fbd55137fe47b44f55190c3714c75f1b21bf834d"
-TARGET = """\
-from more_itertools import chunked_even
-
-for size in (0, -17):
-    source = iter('abcd')
-    try:
-        result = list(chunked_even(source, size))
-    except ValueError:
-        assert size < 0, 'zero must yield no chunks'
-    else:
-        assert size == 0 and result == [], 'negative sizes must raise ValueError'
-    assert next(source) == 'a' and list(source) == ['b', 'c', 'd']
-"""
-REGRESSION = """\
-import unittest
-from tests.test_more import ChunkedEvenTests
-
-suite = unittest.defaultTestLoader.loadTestsFromTestCase(ChunkedEvenTests)
-assert suite.countTestCases() == 8, 'expected eight fixed-base regression cases'
-result = unittest.TextTestRunner(verbosity=2).run(suite)
-raise SystemExit(not result.wasSuccessful())
-"""
+TARGET = Path(__file__).with_name("target.py").read_text(encoding="utf-8")
+REGRESSION = Path(__file__).with_name("regression.py").read_text(encoding="utf-8")
 
 
 def verify(repo, patch_path, docker_prefix):

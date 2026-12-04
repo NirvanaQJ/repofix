@@ -4,6 +4,7 @@ import json
 import signal
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -73,6 +74,111 @@ def baseline_task(tmp_path):
     }
     path.write_text(json.dumps(data))
     return repo, path, data
+
+
+@pytest.mark.parametrize("command", ["baseline", "prepare-task"])
+def test_snapshot_archive_error_is_reported_without_starting_docker(baseline_task, capsys, monkeypatch, command):
+    repo, task, _ = baseline_task
+    (task.parent / "visible.py").write_text("raise AssertionError('target failure')\n")
+    output = task.parent / "prepared"
+
+    def invalid_archive(**_options):
+        raise tarfile.ReadError("invalid archive")
+
+    monkeypatch.setattr(tarfile, "open", invalid_archive)
+    args = [command, str(task), "--repo", str(repo)]
+    if command == "prepare-task":
+        args.extend(["--output-dir", str(output)])
+
+    assert main(args) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "setup_error"
+    assert "Invalid Git snapshot archive" in report["error"]
+    assert not output.exists()
+
+
+def test_prepare_task_pins_the_commit_and_exports_only_public_inputs(baseline_task, capsys):
+    repo, draft, card = baseline_task
+    digest = card.pop("repo_snapshot_hash")
+    (draft.parent / "visible.py").write_text("from sample import value\nassert value == 2\n")
+    card["reference_commit"] = "trusted-only"
+    card["test_profile"]["hidden_case"] = "trusted-only"
+    draft.write_text(json.dumps(card))
+    output = draft.parent / "prepared"
+    args = ["prepare-task", str(draft), "--repo", str(repo), "--output-dir", str(output)]
+
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["repo_snapshot_hash"] == digest
+    assert {item.name for item in output.iterdir()} == {"task.json", "repro.py"}
+    prepared = (output / "task.json").read_text()
+    assert "trusted-only" not in prepared
+    assert load_task(output / "task.json").test_profile.argv[-1] == (draft.parent / "visible.py").read_text()
+    assert main(args) == 2
+    assert json.loads(capsys.readouterr().out)["stage"] == "prepare_task"
+    assert (output / "task.json").read_text() == prepared
+    assert (repo / "sample.py").read_text() == "value = 99\n"
+
+
+@pytest.mark.parametrize(("failure", "stage", "exit_code", "container_count"), [
+    (None, "complete", 0, 6),
+    ("snapshot", "snapshot", 2, 0),
+    ("empty_scope", "source_paths", 2, 0),
+    ("visible", "baseline_visible", 1, 1),
+    ("target", "baseline_target", 1, 2),
+    ("regression", "reference_regression", 1, 6),
+])
+def test_admit_task_checks_fixed_base_and_independent_reference(
+    baseline_task, capsys, stub_docker_profile, failure, stage, exit_code, container_count,
+):
+    repo, task, card = baseline_task
+    args = ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", "-c", "user.name=Fixture",
+            "-c", "user.email=fixture@example.invalid"]
+    (repo / "sample.py").write_text("value = 2\n")
+    subprocess.run([*args, "add", "sample.py"], check=True)
+    subprocess.run([*args, "commit", "--quiet", "--no-gpg-sign", "-m", "reference fix"], check=True)
+    reference = subprocess.check_output([*args, "rev-parse", "HEAD"], text=True).strip()
+    (repo / "sample.py").write_text("value = 99\n")
+
+    visible = "assert value == 1" if failure == "visible" else "assert value == 2, 'target failure'"
+    if failure == "snapshot":
+        card["repo_snapshot_hash"] = "sha256:" + "0" * 64
+        task.write_text(json.dumps(card))
+    if failure == "empty_scope":
+        card["allowed_paths"] = []
+        task.write_text(json.dumps(card))
+    (task.parent / "visible.py").write_text(f"from sample import value\n{visible}\n")
+    target = task.parent / "target.py"
+    target.write_text("from sample import value\n" + ("raise TypeError('unrelated')\n" if failure == "target"
+                                                   else "assert value * 2 == 4, 'independent failure'\n"))
+    regression = task.parent / "regression.py"
+    regression.write_text("from sample import value\n" + ("assert value == 1\n" if failure == "regression"
+                                                       else "assert isinstance(value, int)\n"))
+    executed = []
+    real_run = subprocess.run
+
+    def execute(argv, **options):
+        executed.append(options["cwd"])
+        image_index = argv.index(f"python@{card['image_digest']}")
+        _, flag, option, wrapper, _, *arguments = argv[image_index + 1:]
+        return real_run([sys.executable, flag, option, wrapper, sys.executable, *arguments], **options)
+
+    stub_docker_profile(execute)
+    assert main(["admit", str(task), "--repo", str(repo), "--reference", reference, "--target", str(target),
+                 "--regression", str(regression)]) == exit_code
+    report = json.loads(capsys.readouterr().out)
+    assert report["stage"] == stage and len(executed) == container_count
+    assert (repo / "sample.py").read_text() == "value = 99\n"
+    if failure is None:
+        assert report["status"] == "admitted" and report["changed_paths"] == ["sample.py"]
+        assert len(set(executed)) == 2 and len(report["checks"]) == 6
+        assert all(item["passed"] for item in report["checks"].values())
+    elif failure == "snapshot":
+        assert "snapshot digest mismatch" in report["error"]
+    elif failure == "empty_scope":
+        assert "one allowed source path" in report["error"]
+    elif failure == "target":
+        assert "stderr marker was absent" in report["error"]
 
 
 @pytest.mark.parametrize(("test_body", "exit_code", "status", "test_exit"), [
